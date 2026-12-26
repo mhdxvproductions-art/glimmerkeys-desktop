@@ -41,7 +41,11 @@
             "x64"
           ]
         }
-      ]
+      ],
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "GlimmerKeys only uses your microphone if you click the voice button in the AI Assistant.",
+        "NSCameraUsageDescription": "GlimmerKeys only uses your camera if you turn on Hands Camera in Studio."
+      }
     },
     "win": {
       "icon": "build/icon.png",

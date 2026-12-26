@@ -560,7 +560,30 @@ ipcMain.on("check-for-updates", () => {
   checkForUpdates(true);
 });
 
-app.whenReady().then(() => {
+function setupPermissions() {
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+    const url = webContents ? webContents.getURL() : "";
+    if (!isAppUrl(url)) {
+      callback(false);
+      return;
+    }
+    if (permission === "midi" || permission === "midiSysex" || permission === "media" || permission === "clipboard-read" || permission === "fullscreen") {
+      callback(true);
+      return;
+    }
+    callback(false);
+  });
+}
+
+app.whenReady().then(async () => {
+  // Auto-clear stale PWA service workers and HTTP cache on launch so bundled updates
+  // always load immediately (preserves localStorage, IndexedDB, Pro license, and settings).
+  try {
+    await session.defaultSession.clearStorageData({ storages: ["serviceworkers", "cachestorage"] });
+  } catch {
+    // Non-fatal; continue launching.
+  }
+  setupPermissions();
   registerLocalFirstProtocol();
   buildMenu();
   createWindow();
