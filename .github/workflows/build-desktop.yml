@@ -3,8 +3,13 @@ name: Build GlimmerKeys Desktop
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     tags:
       - "v*"
+
+permissions:
+  contents: write
 
 jobs:
   build-mac:
@@ -16,12 +21,16 @@ jobs:
           node-version: 20
       - run: npm install
       - run: npm run dist:mac
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
       - uses: actions/upload-artifact@v4
         with:
           name: GlimmerKeys-mac-dmg
           path: dist/*.dmg
+      - name: Upload Mac dmg to release v1.0.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist
+          gh release upload v1.0.0 dist/GlimmerKeys-1.0.0-universal.dmg --clobber --repo "${{ github.repository }}"
 
   build-win:
     runs-on: windows-latest
@@ -36,3 +45,10 @@ jobs:
         with:
           name: GlimmerKeys-win-exe
           path: dist/*.exe
+      - name: Upload Windows exe to release v1.0.0
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist
+          gh release upload v1.0.0 dist/GlimmerKeys-Setup-1.0.0.exe --clobber --repo "${{ github.repository }}"
