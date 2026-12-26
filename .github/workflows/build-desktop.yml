@@ -30,6 +30,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -la dist
+          test -f dist/GlimmerKeys-1.0.0-universal.dmg
           gh release upload v1.0.0 dist/GlimmerKeys-1.0.0-universal.dmg --clobber --repo "${{ github.repository }}"
 
   build-win:
@@ -51,4 +52,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -la dist
+          cp "dist/GlimmerKeys Setup 1.0.0.exe" dist/GlimmerKeys-Setup-1.0.0.exe
           gh release upload v1.0.0 dist/GlimmerKeys-Setup-1.0.0.exe --clobber --repo "${{ github.repository }}"
