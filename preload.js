@@ -1,4 +1,12 @@
-const { ipcRenderer } = require("electron");
+const { contextBridge, ipcRenderer } = require("electron");
+
+contextBridge.exposeInMainWorld("glimmerDesktop", {
+  isDesktop: true,
+  addMidiFolder: () => ipcRenderer.invoke("glimmer-desktop:add-midi-folder"),
+  listMidiFolders: () => ipcRenderer.invoke("glimmer-desktop:list-midi-folders"),
+  removeMidiFolder: (folderPath) => ipcRenderer.invoke("glimmer-desktop:remove-midi-folder", folderPath),
+  readMidiFile: (fullPath) => ipcRenderer.invoke("glimmer-desktop:read-midi-file", fullPath),
+});
 
 function ensureToastStyles() {
   if (document.getElementById("gk-desktop-toast-style")) return;

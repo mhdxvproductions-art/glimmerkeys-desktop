@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, session, shell, net, screen } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, session, shell, net, screen } = require("electron");
 const fs = require("fs");
 const http = require("http");
 const path = require("path");
@@ -597,4 +597,105 @@ app.whenReady().then(async () => {
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
+});
+
+// ---- Persistent MIDI folders (desktop) ----
+const fsp = fs.promises;
+
+function midiFoldersFile() {
+  return path.join(app.getPath("userData"), "midi-folders.json");
+}
+
+function loadMidiFolders() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(midiFoldersFile(), "utf8"));
+    const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed && parsed.folders) ? parsed.folders : [];
+    return [...new Set(list.filter((p) => typeof p === "string" && p.length > 0))];
+  } catch {
+    return [];
+  }
+}
+
+function saveMidiFolders(list) {
+  fs.writeFileSync(midiFoldersFile(), JSON.stringify(list, null, 2));
+}
+
+async function scanMidiFolder(root, dir, depth, out) {
+  if (depth > 24) return;
+  let entries;
+  try {
+    entries = await fsp.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await scanMidiFolder(root, full, depth + 1, out);
+    } else if (entry.isFile() && /\.midi?$/i.test(entry.name)) {
+      try {
+        const st = await fsp.stat(full);
+        out.push({ name: entry.name, fullPath: full, relative: path.relative(root, full), mtimeMs: st.mtimeMs, size: st.size });
+      } catch {
+        /* skip unreadable file */
+      }
+    }
+  }
+}
+
+async function listMidiFoldersWithFiles() {
+  const folders = loadMidiFolders();
+  const out = [];
+  for (const folder of folders) {
+    const files = [];
+    let missing = false;
+    try {
+      const st = await fsp.stat(folder);
+      if (!st.isDirectory()) missing = true;
+    } catch {
+      missing = true;
+    }
+    if (!missing) await scanMidiFolder(folder, folder, 0, files);
+    out.push({ path: folder, name: path.basename(folder) || folder, missing, files });
+  }
+  return out;
+}
+
+function isInsideSavedFolder(target) {
+  const resolved = path.resolve(target);
+  return loadMidiFolders().some((folder) => {
+    const root = path.resolve(folder);
+    const rel = path.relative(root, resolved);
+    return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  });
+}
+
+ipcMain.handle("glimmer-desktop:add-midi-folder", async (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender) || undefined;
+  const result = await dialog.showOpenDialog(win, {
+    title: "Add MIDI folder",
+    properties: ["openDirectory", "multiSelections"],
+  });
+  if (!result.canceled && result.filePaths.length) {
+    const list = loadMidiFolders();
+    for (const p of result.filePaths) if (!list.includes(p)) list.push(p);
+    saveMidiFolders(list);
+  }
+  return listMidiFoldersWithFiles();
+});
+
+ipcMain.handle("glimmer-desktop:list-midi-folders", () => listMidiFoldersWithFiles());
+
+ipcMain.handle("glimmer-desktop:remove-midi-folder", (_event, folderPath) => {
+  if (typeof folderPath === "string") saveMidiFolders(loadMidiFolders().filter((p) => p !== folderPath));
+  return listMidiFoldersWithFiles();
+});
+
+ipcMain.handle("glimmer-desktop:read-midi-file", async (_event, fullPath) => {
+  if (typeof fullPath !== "string" || !/\.midi?$/i.test(fullPath)) throw new Error("Not a MIDI file");
+  const real = await fsp.realpath(fullPath);
+  if (!/\.midi?$/i.test(real) || !isInsideSavedFolder(real) || !isInsideSavedFolder(fullPath)) throw new Error("File is not inside a saved MIDI folder");
+  const buf = await fsp.readFile(real);
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 });
