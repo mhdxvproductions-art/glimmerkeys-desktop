@@ -1,0 +1,10 @@
+Salamander Grand Piano
+by Alexander Holm
+https://archive.org/details/SalamanderGrandPianoV3
+
+Licensed under Creative Commons Attribution 3.0 Unported
+https://creativecommons.org/licenses/by/3.0/
+
+A subset of the samples (the notes Tone.js uses for its Salamander demo)
+is bundled so GlimmerKeys can play without a third-party CDN.
+The audio files themselves are unmodified.
