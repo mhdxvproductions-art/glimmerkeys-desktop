@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, ipcMain, session, shell, net } = require("electron");
+const { app, BrowserWindow, Menu, ipcMain, session, shell, net, screen } = require("electron");
 const fs = require("fs");
 const http = require("http");
 const path = require("path");
@@ -387,10 +387,102 @@ function buildMenu() {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+
+const WINDOW_STATE_FILE = "window-state.json";
+const DEFAULT_WIDTH = 1440;
+const DEFAULT_HEIGHT = 900;
+const MIN_SAVED_WIDTH = 600;
+const MIN_SAVED_HEIGHT = 400;
+
+function windowStatePath() {
+  return path.join(app.getPath("userData"), WINDOW_STATE_FILE);
+}
+
+function boundsOnScreen(bounds) {
+  return screen.getAllDisplays().some((display) => {
+    const area = display.workArea || display.bounds;
+    return (
+      bounds.x < area.x + area.width &&
+      bounds.x + bounds.width > area.x &&
+      bounds.y < area.y + area.height &&
+      bounds.y + bounds.height > area.y
+    );
+  });
+}
+
+function readWindowState() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(windowStatePath(), "utf8"));
+    if (!saved || typeof saved !== "object") return null;
+    const width = Math.round(Number(saved.width));
+    const height = Math.round(Number(saved.height));
+    if (!Number.isFinite(width) || !Number.isFinite(height)) return null;
+    if (width < MIN_SAVED_WIDTH || height < MIN_SAVED_HEIGHT) return null;
+    const state = { width, height, isMaximized: saved.isMaximized === true };
+    const x = Math.round(Number(saved.x));
+    const y = Math.round(Number(saved.y));
+    if (Number.isFinite(x) && Number.isFinite(y) && boundsOnScreen({ x, y, width, height })) {
+      state.x = x;
+      state.y = y;
+    }
+    return state;
+  } catch {
+    return null;
+  }
+}
+
+function trackWindowState(win) {
+  let timer = null;
+  let normalBounds = win.getNormalBounds ? win.getNormalBounds() : win.getBounds();
+
+  const write = () => {
+    timer = null;
+    if (win.isDestroyed()) return;
+    try {
+      const state = {
+        width: normalBounds.width,
+        height: normalBounds.height,
+        isMaximized: win.isMaximized()
+      };
+      if (Number.isFinite(normalBounds.x) && Number.isFinite(normalBounds.y)) {
+        state.x = normalBounds.x;
+        state.y = normalBounds.y;
+      }
+      fs.writeFileSync(windowStatePath(), JSON.stringify(state));
+    } catch {
+      // Ignore a failed save; the next change tries again.
+    }
+  };
+
+  const rememberNormalBounds = () => {
+    if (win.isDestroyed() || win.isMaximized() || win.isMinimized() || win.isFullScreen()) return;
+    normalBounds = win.getBounds();
+  };
+
+  const schedule = () => {
+    rememberNormalBounds();
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(write, 300);
+  };
+
+  const saveNow = () => {
+    rememberNormalBounds();
+    if (timer) clearTimeout(timer);
+    write();
+  };
+
+  win.on("resize", schedule);
+  win.on("move", schedule);
+  win.on("maximize", saveNow);
+  win.on("unmaximize", saveNow);
+  win.on("close", saveNow);
+}
+
 function createWindow() {
-  mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 900,
+  const savedState = readWindowState();
+  const windowOptions = {
+    width: savedState ? savedState.width : DEFAULT_WIDTH,
+    height: savedState ? savedState.height : DEFAULT_HEIGHT,
     minWidth: 1024,
     minHeight: 680,
     show: false,
@@ -404,7 +496,14 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: true
     }
-  });
+  };
+  if (savedState && Number.isFinite(savedState.x) && Number.isFinite(savedState.y)) {
+    windowOptions.x = savedState.x;
+    windowOptions.y = savedState.y;
+  }
+  mainWindow = new BrowserWindow(windowOptions);
+  if (savedState && savedState.isMaximized) mainWindow.maximize();
+  trackWindowState(mainWindow);
 
   const showWindow = () => {
     if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) mainWindow.show();
