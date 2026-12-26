@@ -699,3 +699,91 @@ ipcMain.handle("glimmer-desktop:read-midi-file", async (_event, fullPath) => {
   const buf = await fsp.readFile(real);
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 });
+
+// ---- Default export folder (desktop) ----
+function exportFolderFile() {
+  return path.join(app.getPath("userData"), "export-folder.json");
+}
+
+function defaultExportFolder() {
+  try {
+    const videos = app.getPath("videos");
+    if (videos && fs.existsSync(videos)) return videos;
+  } catch {
+    /* videos folder unavailable */
+  }
+  return app.getPath("downloads");
+}
+
+function currentExportFolder() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(exportFolderFile(), "utf8"));
+    if (parsed && typeof parsed.path === "string" && parsed.path && fs.existsSync(parsed.path) && fs.statSync(parsed.path).isDirectory()) {
+      return { path: parsed.path, isCustom: true };
+    }
+  } catch {
+    /* use the default */
+  }
+  return { path: defaultExportFolder(), isCustom: false };
+}
+
+function safeExportName(fileName) {
+  let name = typeof fileName === "string" ? fileName : "";
+  name = path.basename(name.replace(/\\/g, "/"));
+  name = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").replace(/^[.\s]+/, "").trim();
+  return name || "glimmerkeys-export";
+}
+
+ipcMain.handle("glimmer-desktop:get-export-folder", () => currentExportFolder());
+
+ipcMain.handle("glimmer-desktop:pick-export-folder", async (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender) || undefined;
+  const current = currentExportFolder();
+  const result = await dialog.showOpenDialog(win, {
+    title: "Choose export folder",
+    defaultPath: current.path,
+    properties: ["openDirectory", "createDirectory"],
+  });
+  if (result.canceled || !result.filePaths.length) return null;
+  const chosen = result.filePaths[0];
+  fs.writeFileSync(exportFolderFile(), JSON.stringify({ path: chosen }, null, 2));
+  return { path: chosen, isCustom: true };
+});
+
+ipcMain.handle("glimmer-desktop:save-export-file", async (_event, fileName, bytes) => {
+  try {
+    const folder = currentExportFolder().path;
+    await fsp.mkdir(folder, { recursive: true });
+    const safe = safeExportName(fileName);
+    const ext = path.extname(safe);
+    const stem = safe.slice(0, safe.length - ext.length) || "glimmerkeys-export";
+    let target = path.join(folder, safe);
+    for (let n = 2; fs.existsSync(target); n += 1) target = path.join(folder, `${stem} (${n})${ext}`);
+    let data;
+    if (bytes instanceof Uint8Array) data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    else if (bytes instanceof ArrayBuffer) data = Buffer.from(bytes);
+    else if (bytes && bytes.buffer instanceof ArrayBuffer) data = Buffer.from(bytes.buffer, bytes.byteOffset || 0, bytes.byteLength);
+    else throw new Error("No file data");
+    const temp = path.join(folder, `.gk-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.part`);
+    await fsp.writeFile(temp, data);
+    // Re-check right before the rename in case another export took the name.
+    while (fs.existsSync(target)) {
+      const m = / \((\d+)\)/.exec(path.basename(target, ext));
+      const n = m ? Number(m[1]) + 1 : 2;
+      target = path.join(folder, `${stem} (${n})${ext}`);
+    }
+    await fsp.rename(temp, target);
+    return { ok: true, filePath: target, folder, fileName: path.basename(target) };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+});
+
+ipcMain.handle("glimmer-desktop:show-export-file", (_event, filePath) => {
+  if (typeof filePath === "string" && filePath) shell.showItemInFolder(filePath);
+});
+
+ipcMain.handle("glimmer-desktop:open-export-folder", async (_event, folderPath) => {
+  const target = typeof folderPath === "string" && folderPath ? folderPath : currentExportFolder().path;
+  await shell.openPath(target);
+});

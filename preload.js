@@ -6,6 +6,11 @@ contextBridge.exposeInMainWorld("glimmerDesktop", {
   listMidiFolders: () => ipcRenderer.invoke("glimmer-desktop:list-midi-folders"),
   removeMidiFolder: (folderPath) => ipcRenderer.invoke("glimmer-desktop:remove-midi-folder", folderPath),
   readMidiFile: (fullPath) => ipcRenderer.invoke("glimmer-desktop:read-midi-file", fullPath),
+  getExportFolder: () => ipcRenderer.invoke("glimmer-desktop:get-export-folder"),
+  pickExportFolder: () => ipcRenderer.invoke("glimmer-desktop:pick-export-folder"),
+  saveExportFile: (fileName, bytes) => ipcRenderer.invoke("glimmer-desktop:save-export-file", fileName, bytes),
+  showExportFile: (filePath) => ipcRenderer.invoke("glimmer-desktop:show-export-file", filePath),
+  openExportFolder: (folderPath) => ipcRenderer.invoke("glimmer-desktop:open-export-folder", folderPath),
 });
 
 function ensureToastStyles() {
