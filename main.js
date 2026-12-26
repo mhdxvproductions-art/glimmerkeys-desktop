@@ -1,17 +1,13 @@
-const { app, BrowserWindow, Menu, ipcMain, session, shell } = require("electron");
-const crypto = require("crypto");
+const { app, BrowserWindow, Menu, ipcMain, session, shell, net } = require("electron");
 const fs = require("fs");
 const http = require("http");
 const path = require("path");
 
 const APP_URL = "https://play.musichelpdude.com";
 const APP_ORIGIN = "https://play.musichelpdude.com";
-const VERSION_FILE = () => path.join(app.getPath("userData"), "glimmerkeys-version.json");
 const OFFLINE_DIR = path.join(__dirname, "offline-bundle");
 
 let mainWindow = null;
-let loadedHash = null;
-let pendingHash = null;
 let localServer = null;
 let localOrigin = null;
 let showingOffline = false;
@@ -19,41 +15,142 @@ let showingOffline = false;
 const MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".json": "application/json",
   ".webmanifest": "application/manifest+json",
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
   ".ico": "image/x-icon",
   ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
   ".mid": "audio/midi",
   ".midi": "audio/midi",
   ".woff": "font/woff",
   ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
   ".txt": "text/plain; charset=utf-8",
   ".wasm": "application/wasm"
 };
 
-function readStoredHash() {
+function cachedAppDir() {
+  return path.join(app.getPath("userData"), "cached-app");
+}
+
+function getMimeType(filePath) {
+  return MIME[path.extname(filePath).toLowerCase()] || "application/octet-stream";
+}
+
+function safeJoin(root, pathname) {
+  let decoded;
   try {
-    const data = JSON.parse(fs.readFileSync(VERSION_FILE(), "utf8"));
-    return typeof data.hash === "string" ? data.hash : null;
+    decoded = decodeURIComponent(pathname);
   } catch {
     return null;
   }
+  if (decoded.includes("\0")) return null;
+  const rel = decoded.replace(/^\/+/, "");
+  const resolved = path.resolve(root, rel);
+  const rootResolved = path.resolve(root);
+  if (resolved !== rootResolved && !resolved.startsWith(rootResolved + path.sep)) return null;
+  return resolved;
 }
 
-function saveHash(hash) {
-  fs.mkdirSync(path.dirname(VERSION_FILE()), { recursive: true });
-  fs.writeFileSync(VERSION_FILE(), JSON.stringify({ hash }), "utf8");
+function isFile(filePath) {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
 }
 
-async function fetchLiveHash() {
-  const res = await fetch(APP_URL + "/index.html", { cache: "no-store" });
-  if (!res.ok) return null;
-  const body = Buffer.from(await res.arrayBuffer());
-  return crypto.createHash("sha256").update(body).digest("hex");
+function localRoots() {
+  const roots = [];
+  const cached = cachedAppDir();
+  if (isFile(path.join(cached, "index.html"))) roots.push(cached);
+  roots.push(OFFLINE_DIR);
+  return roots;
+}
+
+function findLocalFile(pathname) {
+  const wantsIndex = pathname === "/" || pathname === "";
+  for (const root of localRoots()) {
+    const candidate = safeJoin(root, wantsIndex ? "/index.html" : pathname);
+    if (!candidate) continue;
+    if (isFile(candidate)) return candidate;
+    if (!path.extname(candidate)) {
+      const index = path.join(root, "index.html");
+      if (isFile(index)) return index;
+    }
+  }
+  return null;
+}
+
+function activeIndexPath() {
+  const cached = path.join(cachedAppDir(), "index.html");
+  if (isFile(cached)) return cached;
+  return path.join(OFFLINE_DIR, "index.html");
+}
+
+function fileResponse(filePath, request) {
+  const data = fs.readFileSync(filePath);
+  const type = getMimeType(filePath);
+  const range = request.headers.get("range");
+  if (range) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+    if (match && (match[1] || match[2])) {
+      const size = data.length;
+      let start = match[1] ? parseInt(match[1], 10) : Math.max(0, size - parseInt(match[2], 10));
+      let end = match[1] && match[2] ? parseInt(match[2], 10) : size - 1;
+      if (!match[1] && match[2]) end = size - 1;
+      if (start < size && start <= end) {
+        end = Math.min(end, size - 1);
+        const slice = data.subarray(start, end + 1);
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            "content-type": type,
+            "cache-control": "no-cache",
+            "accept-ranges": "bytes",
+            "content-range": "bytes " + start + "-" + end + "/" + size,
+            "content-length": String(slice.length)
+          }
+        });
+      }
+    }
+  }
+  return new Response(data, {
+    status: 200,
+    headers: {
+      "content-type": type,
+      "cache-control": "no-cache",
+      "accept-ranges": "bytes"
+    }
+  });
+}
+
+function registerLocalFirstProtocol() {
+  session.defaultSession.protocol.handle("https", async (request) => {
+    try {
+      const url = new URL(request.url);
+      if (
+        url.origin === APP_ORIGIN &&
+        request.method === "GET" &&
+        !url.pathname.startsWith("/.netlify/") &&
+        !url.pathname.startsWith("/api/")
+      ) {
+        const filePath = findLocalFile(url.pathname);
+        if (filePath) return fileResponse(filePath, request);
+      }
+    } catch {
+      // Fall through to the network.
+    }
+    return net.fetch(request, { bypassCustomProtocolHandlers: true });
+  });
 }
 
 function isPayPalUrl(url) {
@@ -98,8 +195,7 @@ function startLocalServer() {
         if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
           target = path.join(OFFLINE_DIR, "index.html");
         }
-        const ext = path.extname(target).toLowerCase();
-        res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream", "Cache-Control": "no-cache" });
+        res.writeHead(200, { "Content-Type": getMimeType(target), "Cache-Control": "no-cache" });
         fs.createReadStream(target).pipe(res);
       } catch {
         res.writeHead(500);
@@ -140,22 +236,96 @@ async function loadOfflineFallback() {
   await mainWindow.loadFile(path.join(__dirname, "offline.html"));
 }
 
+async function fetchRemote(url) {
+  return net.fetch(url, { bypassCustomProtocolHandlers: true, cache: "no-store" });
+}
+
+function referencedPaths(html) {
+  const found = new Set(["/sw.js", "/registerSW.js", "/manifest.webmanifest", "/ios-install.js"]);
+  const re = /(?:src|href)=["'](\/[^"']+)["']/g;
+  let match;
+  while ((match = re.exec(html))) {
+    const p = match[1].split("?")[0].split("#")[0];
+    if (p.startsWith("//")) continue;
+    found.add(p);
+  }
+  return [...found];
+}
+
+async function downloadInto(root, pathname) {
+  const target = safeJoin(root, pathname);
+  if (!target) return;
+  const res = await fetchRemote(APP_ORIGIN + pathname);
+  if (!res.ok) throw new Error("download failed " + pathname);
+  const body = Buffer.from(await res.arrayBuffer());
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, body);
+}
+
+async function refreshCachedApp() {
+  const remoteRes = await fetchRemote(APP_URL + "/index.html");
+  if (!remoteRes.ok) return false;
+  const remoteHtml = Buffer.from(await remoteRes.arrayBuffer());
+  let localHtml = Buffer.alloc(0);
+  try {
+    localHtml = fs.readFileSync(activeIndexPath());
+  } catch {
+    localHtml = Buffer.alloc(0);
+  }
+  if (remoteHtml.equals(localHtml)) return false;
+
+  const staging = cachedAppDir() + ".next";
+  fs.rmSync(staging, { recursive: true, force: true });
+  fs.mkdirSync(staging, { recursive: true });
+  fs.writeFileSync(path.join(staging, "index.html"), remoteHtml);
+
+  const html = remoteHtml.toString("utf8");
+  for (const pathname of referencedPaths(html)) {
+    if (pathname === "/" || pathname === "/index.html") continue;
+    const existing = findLocalFile(pathname);
+    const staged = safeJoin(staging, pathname);
+    if (!staged) continue;
+    // Reuse an unchanged local copy when the remote file is the same hashed asset already on disk.
+    if (existing && pathname.startsWith("/assets/") && path.basename(existing) === path.basename(staged)) {
+      fs.mkdirSync(path.dirname(staged), { recursive: true });
+      fs.copyFileSync(existing, staged);
+      continue;
+    }
+    await downloadInto(staging, pathname);
+  }
+
+  // Keep bundled samples and other static files available offline in the cache.
+  copyMissingTree(OFFLINE_DIR, staging);
+
+  const dest = cachedAppDir();
+  const backup = dest + ".prev";
+  fs.rmSync(backup, { recursive: true, force: true });
+  if (fs.existsSync(dest)) fs.renameSync(dest, backup);
+  fs.renameSync(staging, dest);
+  fs.rmSync(backup, { recursive: true, force: true });
+  return true;
+}
+
+function copyMissingTree(from, to) {
+  if (!fs.existsSync(from)) return;
+  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+    const src = path.join(from, entry.name);
+    const dest = path.join(to, entry.name);
+    if (entry.isDirectory()) {
+      fs.mkdirSync(dest, { recursive: true });
+      copyMissingTree(src, dest);
+    } else if (!fs.existsSync(dest)) {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(src, dest);
+    }
+  }
+}
+
 async function checkForUpdates(manual) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   try {
-    const hash = await fetchLiveHash();
-    if (!hash) {
-      if (manual) mainWindow.webContents.send("update-status", "Could not check for updates right now.");
-      return;
-    }
-    if (!loadedHash) loadedHash = readStoredHash();
-    if (!loadedHash) {
-      loadedHash = hash;
-      saveHash(hash);
-      return;
-    }
-    if (hash !== loadedHash) {
-      pendingHash = hash;
+    const changed = await refreshCachedApp();
+    if (changed) {
       mainWindow.webContents.send("update-available");
     } else if (manual) {
       mainWindow.webContents.send("update-status", "GlimmerKeys is up to date.");
@@ -166,14 +336,14 @@ async function checkForUpdates(manual) {
 }
 
 async function applyUpdate() {
-  const nextHash = pendingHash || (await fetchLiveHash().catch(() => null));
+  try {
+    await refreshCachedApp();
+  } catch {
+    // Offline: keep the current local copy.
+  }
   // Clear only cached web files. localStorage, IndexedDB, cookies, the Pro license, and the MIDI library stay.
   await session.defaultSession.clearCache();
   await session.defaultSession.clearStorageData({ storages: ["cachestorage", "serviceworkers"] });
-  if (nextHash) {
-    saveHash(nextHash);
-    loadedHash = nextHash;
-  }
   app.relaunch();
   app.exit(0);
 }
@@ -223,6 +393,7 @@ function createWindow() {
     height: 900,
     minWidth: 1024,
     minHeight: 680,
+    show: false,
     backgroundColor: "#070b16",
     title: "GlimmerKeys",
     autoHideMenuBar: process.platform !== "darwin",
@@ -234,6 +405,12 @@ function createWindow() {
       sandbox: true
     }
   });
+
+  const showWindow = () => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) mainWindow.show();
+  };
+  mainWindow.once("ready-to-show", showWindow);
+  setTimeout(showWindow, 1500);
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isAppUrl(url) || isPayPalUrl(url)) {
@@ -285,10 +462,11 @@ ipcMain.on("check-for-updates", () => {
 });
 
 app.whenReady().then(() => {
+  registerLocalFirstProtocol();
   buildMenu();
   createWindow();
-  setTimeout(() => checkForUpdates(false), 5000);
-  setInterval(() => checkForUpdates(false), 30 * 60 * 1000);
+  setTimeout(() => checkForUpdates(false).catch(() => {}), 5000);
+  setInterval(() => checkForUpdates(false).catch(() => {}), 30 * 60 * 1000);
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
