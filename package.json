@@ -1,7 +1,7 @@
 {
   "name": "glimmerkeys-desktop",
   "productName": "GlimmerKeys",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "GlimmerKeys Desktop App (macOS & Windows)",
   "author": "MUSICHELPDUDE",
   "main": "main.js",

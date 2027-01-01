@@ -496,11 +496,61 @@ async function checkForUpdates(manual) {
   }
 }
 
+let applyingUpdate = false;
+
+function readCachedVersion() {
+  for (const root of localRoots()) {
+    try {
+      const data = JSON.parse(fs.readFileSync(path.join(root, "version.json"), "utf8"));
+      if (data && typeof data.version === "string" && data.version.trim()) return data.version.trim();
+    } catch {
+      // Try next root.
+    }
+  }
+  return null;
+}
+
+function isVersionNewer(live, cached) {
+  if (!live) return false;
+  if (!cached) return true;
+  const a = live.split(".").map((n) => parseInt(n, 10) || 0);
+  const b = cached.split(".").map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const ai = a[i] || 0;
+    const bi = b[i] || 0;
+    if (ai !== bi) return ai > bi;
+  }
+  return false;
+}
+
 async function applyUpdate() {
+  if (applyingUpdate) return;
+  applyingUpdate = true;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("update-status", "Updating…");
+  }
+  let timer = null;
   try {
-    await refreshCachedApp();
+    await Promise.race([
+      (async () => {
+        const res = await fetchRemote(APP_URL + "/version.json");
+        if (!res.ok) return;
+        const data = await res.json();
+        const liveVersion = data && typeof data.version === "string" ? data.version.trim() : null;
+        const cachedVersion = readCachedVersion();
+        if (isVersionNewer(liveVersion, cachedVersion)) {
+          await refreshCachedApp();
+        }
+      })(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("update timeout")), 10000);
+      })
+    ]);
   } catch {
-    // Offline: keep the current local copy.
+    // Offline or timed out: keep the current local copy.
+  } finally {
+    if (timer) clearTimeout(timer);
   }
   // Clear only cached web files. localStorage, IndexedDB, cookies, the Pro license, and the MIDI library stay.
   await session.defaultSession.clearCache();
