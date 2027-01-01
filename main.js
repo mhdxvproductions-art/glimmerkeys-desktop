@@ -240,26 +240,139 @@ async function fetchRemote(url) {
   return net.fetch(url, { bypassCustomProtocolHandlers: true, cache: "no-store" });
 }
 
+function normalizeLocalPath(raw, baseDir = "/") {
+  if (typeof raw !== "string") return null;
+  let cleaned = raw.trim().split("?")[0].split("#")[0];
+  if (!cleaned) return null;
+  if (cleaned.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(cleaned)) return null;
+  if (cleaned.includes("${") || cleaned.includes("{") || cleaned.includes("}") || cleaned.includes("\0")) return null;
+  const resolved = cleaned.startsWith("/") ? path.posix.normalize(cleaned) : path.posix.normalize(path.posix.join(baseDir, cleaned));
+  if (!resolved.startsWith("/") || resolved.startsWith("/../") || resolved === "/..") return null;
+  return resolved;
+}
+
 function referencedPaths(html) {
-  const found = new Set(["/sw.js", "/registerSW.js", "/manifest.webmanifest", "/ios-install.js"]);
+  const found = new Set([
+    "/sw.js",
+    "/registerSW.js",
+    "/manifest.webmanifest",
+    "/ios-install.js",
+    "/version.json"
+  ]);
   const re = /(?:src|href)=["'](\/[^"']+)["']/g;
   let match;
   while ((match = re.exec(html))) {
-    const p = match[1].split("?")[0].split("#")[0];
-    if (p.startsWith("//")) continue;
-    found.add(p);
+    const p = normalizeLocalPath(match[1]);
+    if (p) found.add(p);
   }
   return [...found];
 }
 
+function extractSwPaths(swText, swPathname) {
+  const found = [];
+  const baseDir = path.posix.dirname(swPathname);
+  const precacheRe = /url\s*:\s*["']([^"']+)["']/g;
+  let match;
+  while ((match = precacheRe.exec(swText))) {
+    const p = normalizeLocalPath(match[1], baseDir);
+    if (p) found.push(p);
+  }
+  const defineRe = /define\s*\(\s*\[([^\]]+)\]/g;
+  while ((match = defineRe.exec(swText))) {
+    const depRe = /["']([^"']+)["']/g;
+    let dep;
+    while ((dep = depRe.exec(match[1]))) {
+      let depPath = dep[1];
+      if (!path.posix.extname(depPath)) depPath += ".js";
+      const p = normalizeLocalPath(depPath, baseDir);
+      if (p) found.push(p);
+    }
+  }
+  const importScriptsRe = /importScripts\s*\(([^)]+)\)/g;
+  while ((match = importScriptsRe.exec(swText))) {
+    const argRe = /["']([^"']+)["']/g;
+    let arg;
+    while ((arg = argRe.exec(match[1]))) {
+      const p = normalizeLocalPath(arg[1], baseDir);
+      if (p) found.push(p);
+    }
+  }
+  return found;
+}
+
+function extractCodePaths(text, pathname) {
+  const found = [];
+  const baseDir = path.posix.dirname(pathname);
+  const assetRe = /["'`]((?:\.\/|\/)?(?:assets|samples|models|library|songs|icons|fonts)\/[A-Za-z0-9._\/-]+\.(?:js|mjs|css|json|bin|wasm|png|jpe?g|webp|svg|ico|woff2?|ttf|otf|mp3|wav|ogg|midi?))["'`]/g;
+  let match;
+  while ((match = assetRe.exec(text))) {
+    const p = normalizeLocalPath(match[1], "/");
+    if (p) found.push(p);
+  }
+  if (/\.css$/i.test(pathname)) {
+    const urlRe = /url\(\s*["']?([^"')]+)["']?\s*\)/gi;
+    while ((match = urlRe.exec(text))) {
+      const p = normalizeLocalPath(match[1], baseDir);
+      if (p) found.push(p);
+    }
+  }
+  return found;
+}
+
+function extractJsonPaths(text, pathname) {
+  const found = [];
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return found;
+  }
+  const baseDir = path.posix.dirname(pathname);
+  if (pathname.endsWith("manifest.webmanifest") && Array.isArray(data.icons)) {
+    for (const icon of data.icons) {
+      if (icon && typeof icon.src === "string") {
+        const p = normalizeLocalPath(icon.src, baseDir);
+        if (p) found.push(p);
+      }
+    }
+  }
+  if (Array.isArray(data.weightsManifest)) {
+    for (const group of data.weightsManifest) {
+      if (group && Array.isArray(group.paths)) {
+        for (const shard of group.paths) {
+          const p = normalizeLocalPath(shard, baseDir);
+          if (p) found.push(p);
+        }
+      }
+    }
+  }
+  if (pathname === "/library/library.json" && Array.isArray(data.items)) {
+    for (const item of data.items) {
+      if (item && typeof item.file === "string") {
+        const p = normalizeLocalPath(item.file, baseDir);
+        if (p) found.push(p);
+      }
+    }
+  }
+  return found;
+}
+
+function discoverChildPaths(pathname, body) {
+  if (pathname === "/sw.js") return extractSwPaths(body.toString("utf8"), pathname);
+  if (/\.(?:js|mjs|css)$/i.test(pathname)) return extractCodePaths(body.toString("utf8"), pathname);
+  if (pathname.endsWith(".json") || pathname.endsWith(".webmanifest")) return extractJsonPaths(body.toString("utf8"), pathname);
+  return [];
+}
+
 async function downloadInto(root, pathname) {
   const target = safeJoin(root, pathname);
-  if (!target) return;
+  if (!target) return null;
   const res = await fetchRemote(APP_ORIGIN + pathname);
-  if (!res.ok) throw new Error("download failed " + pathname);
+  if (!res.ok) throw new Error("download failed " + pathname + " (" + res.status + ")");
   const body = Buffer.from(await res.arrayBuffer());
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, body);
+  return body;
 }
 
 async function refreshCachedApp() {
@@ -279,31 +392,79 @@ async function refreshCachedApp() {
   fs.mkdirSync(staging, { recursive: true });
   fs.writeFileSync(path.join(staging, "index.html"), remoteHtml);
 
-  const html = remoteHtml.toString("utf8");
-  for (const pathname of referencedPaths(html)) {
-    if (pathname === "/" || pathname === "/index.html") continue;
-    const existing = findLocalFile(pathname);
-    const staged = safeJoin(staging, pathname);
-    if (!staged) continue;
-    // Reuse an unchanged local copy when the remote file is the same hashed asset already on disk.
-    if (existing && pathname.startsWith("/assets/") && path.basename(existing) === path.basename(staged)) {
-      fs.mkdirSync(path.dirname(staged), { recursive: true });
-      fs.copyFileSync(existing, staged);
-      continue;
+  try {
+    const html = remoteHtml.toString("utf8");
+    const queued = new Set(["/", "/index.html"]);
+    const queue = [];
+    const enqueue = (raw) => {
+      const p = normalizeLocalPath(raw);
+      if (!p || queued.has(p)) return;
+      queued.add(p);
+      queue.push(p);
+    };
+
+    for (const pathname of referencedPaths(html)) enqueue(pathname);
+
+    const concurrency = 6;
+    let firstError = null;
+
+    const processOne = async (pathname) => {
+      const existing = findLocalFile(pathname);
+      const staged = safeJoin(staging, pathname);
+      if (!staged) return;
+      let body = null;
+      // Reuse an unchanged local copy when the remote file is the same hashed asset already on disk.
+      if (existing && pathname.startsWith("/assets/") && path.basename(existing) === path.basename(staged)) {
+        fs.mkdirSync(path.dirname(staged), { recursive: true });
+        fs.copyFileSync(existing, staged);
+        if (/\.(?:js|mjs|css)$/i.test(pathname)) body = fs.readFileSync(staged);
+      } else {
+        body = await downloadInto(staging, pathname);
+      }
+      if (body) {
+        for (const child of discoverChildPaths(pathname, body)) enqueue(child);
+      }
+    };
+
+    let index = 0;
+    const worker = async () => {
+      while (!firstError && index < queue.length) {
+        const pathname = queue[index++];
+        try {
+          await processOne(pathname);
+        } catch (err) {
+          if (!firstError) firstError = err;
+        }
+      }
+    };
+
+    const workers = [];
+    for (let i = 0; i < concurrency; i++) workers.push(worker());
+    await Promise.all(workers);
+
+    // Wait for any newly discovered items added during the last batch.
+    while (!firstError && index < queue.length) {
+      const batch = [];
+      for (let i = 0; i < concurrency && index < queue.length; i++) batch.push(worker());
+      await Promise.all(batch);
     }
-    await downloadInto(staging, pathname);
+
+    if (firstError) throw firstError;
+
+    // Keep bundled samples and other static files available offline in the cache.
+    copyMissingTree(OFFLINE_DIR, staging);
+
+    const dest = cachedAppDir();
+    const backup = dest + ".prev";
+    fs.rmSync(backup, { recursive: true, force: true });
+    if (fs.existsSync(dest)) fs.renameSync(dest, backup);
+    fs.renameSync(staging, dest);
+    fs.rmSync(backup, { recursive: true, force: true });
+    return true;
+  } catch (err) {
+    fs.rmSync(staging, { recursive: true, force: true });
+    throw err;
   }
-
-  // Keep bundled samples and other static files available offline in the cache.
-  copyMissingTree(OFFLINE_DIR, staging);
-
-  const dest = cachedAppDir();
-  const backup = dest + ".prev";
-  fs.rmSync(backup, { recursive: true, force: true });
-  if (fs.existsSync(dest)) fs.renameSync(dest, backup);
-  fs.renameSync(staging, dest);
-  fs.rmSync(backup, { recursive: true, force: true });
-  return true;
 }
 
 function copyMissingTree(from, to) {

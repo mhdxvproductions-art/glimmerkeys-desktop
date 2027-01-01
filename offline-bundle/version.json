@@ -1,0 +1,13 @@
+{
+  "version": "1.3.0",
+  "date": "31 Dec 2026",
+  "changes": [
+    "Free Play mode moved right next to Watch and Learn (keeps the exact same keyboard, labels, settings, and song position)",
+    "All note themes, particles and glow lines now work identically in Watch, Learn, and Free Play modes",
+    "Live previews for particles, note themes and glow lines",
+    "All features, modes, sounds, and visual effects are free for everyone (Free keeps only the 10-MIDI import cap and export watermark/intro-outro)",
+    "New instrument sounds: Electric Piano, Strings, Synth Pad, Organ, Music Box",
+    "Import audio from MP4 and MOV videos",
+    "MIDI keyboard note for Chrome and Edge"
+  ]
+}
